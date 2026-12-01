@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Merry Christmas</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { width:100%; height:100%; background:#000; overflow:hidden; -webkit-tap-highlight-color:transparent; }
+  #stage { position:fixed; inset:0; background:radial-gradient(ellipse at 50% 58%, #050a14 0%, #000 70%); }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+  #fx { pointer-events:none; }
+
+  /* 文字（原版 Pygame 里是 Monotype Corsiva 45px） */
+  .caption {
+    position:absolute; left:2.6vmin; top:33%;
+    font-family:"Monotype Corsiva","Segoe Script","Brush Script MT","Snell Roundhand",cursive;
+    color:#fff; line-height:1.2; pointer-events:none; user-select:none;
+    text-shadow:0 0 8px rgba(170,205,255,.9), 0 0 26px rgba(90,140,255,.55), 0 0 60px rgba(60,100,220,.35);
+  }
+  .caption .t1 { font-size:4.8vmin; }
+  .caption .t2 { font-size:3.6vmin; opacity:.9; margin-top:.5vmin; letter-spacing:.06em; }
+
+  .hint {
+    position:absolute; left:50%; bottom:3.2vmin; transform:translateX(-50%);
+    font:400 1.4vmin/1.6 "PingFang SC","Microsoft YaHei",sans-serif;
+    color:rgba(190,214,255,.55); letter-spacing:.16em; pointer-events:none;
+    transition:opacity 1.4s ease; white-space:nowrap;
+  }
+  .hint.fade { opacity:0; }
+
+  @media (max-width:760px), (orientation:portrait) {
+    .caption { left:50%; transform:translateX(-50%); top:auto; bottom:7vmin; text-align:center; white-space:nowrap; }
+    .caption .t1 { font-size:7vmin; }
+    .caption .t2 { font-size:5vmin; }
+    .hint { font-size:2.4vmin; bottom:1.6vmin; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <canvas id="fx"></canvas>
+  <div class="caption"><div class="t1" id="t1">Merry Christmas</div><div class="t2" id="t2">2026</div></div>
+  <div class="hint" id="hint">按住画面左右拖动，转速会跟着你的手</div>
+</div>
+
+<script>
+/* =====================================================================
+   可修改配置区
+   —— 原版 tree.py 里那行 "647" 是作者的个人签名，这里换成了自定义文字
+   ===================================================================== */
+const CONFIG = {
+  mainText      : "Merry Christmas",  // 主标题
+  subText       : "2026",             // 副标题（可改成你的名字 / 寄语，留空则不显示）
+  treePoints    : 50000,              // 树的粒子数（调低=更流畅，调高=更蓬松）
+  groundPoints  : 4000,               // 地面光环粒子
+  starPoints    : 1200,               // 空中亮点
+  heartPoints   : 1000,               // 树顶 3D 爱心
+  snowFlakes    : 10,                 // 前景 2D 大雪花
+  rotationSpeed : 0.0045,             // 每帧(60fps)旋转弧度，与原版一致
+  glow          : 0.50                // 粒子亮度（加色混合强度，太大容易发白）
+};
+
+document.getElementById('t1').textContent = CONFIG.mainText;
+const t2 = document.getElementById('t2');
+if (CONFIG.subText) t2.textContent = CONFIG.subText; else t2.style.display = 'none';
+
+/* ================== 与 tree.py 完全一致的场景参数 ================== */
+const TAU = Math.PI * 2;
+const TREE_HEIGHT = 12.0;
+const CAM_DIST = 13;
+const CAM_HEIGHT = 6.0;
+const PITCH = -0.25;
+const FOCAL_REF = 900 * 0.63;   // 原版 f = HEIGHT*0.63 / depth
+
+/* ------------------ 随机与高斯 ------------------ */
+const rnd = Math.random;
+const rf = (a, b) => a + rnd() * (b - a);
+function ri(a, b) { return a + Math.floor(rnd() * (b - a + 1)); }
+function gauss(mu, sd) {
+  let u = 0, v = 0;
+  while (u === 0) u = rnd();
+  while (v === 0) v = rnd();
+  return mu + sd * Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v);
+}
+
+/* ------------------ 数据缓冲 ------------------ */
+const total = CONFIG.treePoints + CONFIG.groundPoints + CONFIG.starPoints + CONFIG.heartPoints;
+const data = new Float32Array(total * 6);   // x,y,z, r,g,b
+let idx = 0;
+function push(x, y, z, r, g, b) {
+  const o = idx * 6;
+  data[o] = x; data[o + 1] = y; data[o + 2] = z;
+  data[o + 3] = r; data[o + 4] = g; data[o + 5] = b;
+  idx++;
+}
+
+/* ------------------ 圣诞树 ------------------ */
+(function genTree() {
+  const treeN = CONFIG.treePoints;
+  const loops = 9;
+  const spiralN = Math.floor(treeN * 0.7);
+
+  // 70% 螺旋灯带 —— 底部密、顶部稀
+  for (let i = 0; i < spiralN; i++) {
+    const u = rnd();
+    const h = Math.pow(u, 1.6);
+    const y = TREE_HEIGHT * h + 0.2;
+    let baseR = Math.pow(1 - h, 1.1) * 3.2;
+    const wave = Math.max(0, Math.sin((h * 5.8 + 0.15) * TAU));
+    baseR *= 1.0 + 0.65 * wave;
+    const t = u * loops * TAU;
+    const angle = t + rf(-0.22, 0.22);
+    const r = baseR * rf(0.85, 1.08);
+    const x = Math.cos(angle) * r;
+    const z = Math.sin(angle) * r;
+
+    let mid = 1.0 - Math.abs(h - 0.55) * 1.5;
+    mid = Math.max(0.15, mid);
+    const g0 = 155 + 90 * mid;
+    const b0 = 185 + 70 * mid;
+    let cr = 0.84, cg = Math.min(255, g0 + ri(-15, 20)) / 255, cb = Math.min(255, b0 + ri(-15, 35)) / 255;
+    if (rnd() < 0.08) {                       // 点缀更亮的小灯
+      cr = 0.96; cg = (255 - ri(0, 35)) / 255; cb = (230 + ri(0, 25)) / 255;
+    }
+    push(x, y, z, cr, cg, cb);
+  }
+
+  // 30% 随机填充，让轮廓更“毛茸茸”
+  for (let i = 0; i < treeN - spiralN; i++) {
+    const h = Math.pow(rnd(), 1.9);
+    const y = TREE_HEIGHT * h + 0.2 + rf(-0.08, 0.08);
+    let baseR = Math.pow(1 - h, 1.1) * 4.3;
+    const wave = Math.max(0, Math.sin((h * 5.8 + 0.15) * TAU));
+    baseR *= 1.0 + 0.65 * wave;
+    const r = baseR * Math.sqrt(rnd());
+    const angle = rnd() * TAU;
+    const x = Math.cos(angle) * r + rf(-0.08, 0.08);
+    const z = Math.sin(angle) * r + rf(-0.08, 0.08);
+    push(x, y, z, 0.84, ri(165, 225) / 255, ri(190, 250) / 255);
+  }
+})();
+
+/* ------------------ 地面光环（法阵盘子） ------------------ */
+(function genGround() {
+  const rings = [4.6, 6.0, 7.4, 8.8, 10.2, 11.4];
+  for (let i = 0; i < CONFIG.groundPoints; i++) {
+    const ring = rings[Math.floor(rnd() * rings.length)];
+    const r = gauss(ring, 0.3);
+    const theta = rnd() * TAU;
+    const c = rnd() < 0.15 ? ri(235, 255) : ri(190, 235);
+    push(Math.cos(theta) * r, -0.25, Math.sin(theta) * r, (c / 255) * 0.8, (c / 255) * 0.86, 1.0);
+  }
+})();
+
+/* ------------------ 空中 3D 小亮点 ------------------ */
+(function genStars() {
+  for (let i = 0; i < CONFIG.starPoints; i++) {
+    const b = ri(215, 255) / 255;
+    push(rf(-18, 18), rf(3, 18), rf(-18, 18), b, b, 1.0);
+  }
+})();
+
+/* ------------------ 树顶 3D 爱心 ------------------ */
+(function genHeart() {
+  const scale = 0.9, topY = TREE_HEIGHT + 0.05;
+  let guard = 0;
+  while (idx < CONFIG.treePoints + CONFIG.groundPoints + CONFIG.starPoints + CONFIG.heartPoints && guard++ < 400000) {
+    const x = rf(-1.3, 1.3), y = rf(-1.4, 1.4);
+    const f = Math.pow(x * x + y * y - 1, 3) - x * x * (y * y * y);
+    if (f <= 0) {
+      const wx = x * scale * 0.8;
+      const wy = topY + (y + 1.0) * scale * 0.5;
+      const wz = rf(-0.18, 0.18);
+      const dist = Math.hypot(x, y);
+      const fac = Math.max(0.35, 1.15 - 0.5 * dist);
+      let g = Math.max(120, Math.min(255, 130 * fac + 80)) / 255;
+      let b = Math.max(120, Math.min(255, 190 * fac + 70)) / 255;
+      push(wx, wy, wz, 1.0, g, b);
+    }
+  }
+})();
+
+const COUNT = idx;
+
+/* ================== WebGL 渲染 ================== */
+const glCanvas = document.getElementById('gl');
+const fxCanvas = document.getElementById('fx');
+const fx = fxCanvas.getContext('2d');
+const gl = glCanvas.getContext('webgl', { antialias: true, alpha: false, premultipliedAlpha: false })
+        || glCanvas.getContext('experimental-webgl');
+
+const VS = `
+attribute vec3 aPos;
+attribute vec3 aCol;
+uniform vec2 uRes;
+uniform float uFocal;
+uniform float uScale;
+uniform float uAngle;
+varying vec3 vColor;
+const float CAM_DIST = 13.0;
+const float CAM_H = 6.0;
+const float PITCH = -0.25;
+void main() {
+  float ca = cos(uAngle), sa = sin(uAngle);
+  float xz = aPos.x * ca - aPos.z * sa;
+  float zz = aPos.x * sa + aPos.z * ca;
+  float cp = cos(PITCH), sp = sin(PITCH);
+  float yp = aPos.y * cp - zz * sp - CAM_H;
+  float zp = aPos.y * sp + zz * cp + CAM_DIST;
+  float alive = step(0.1, zp);
+  float f = uFocal / max(zp, 0.1);
+  vec2 clip = vec2(2.0 * xz * f / uRes.x, 2.0 * yp * f / uRes.y);
+  gl_Position = vec4(mix(vec2(9.0), clip, alive), 0.0, 1.0);
+  gl_PointSize = alive * max(1.0, (3.6 - zp * 0.13) * uScale);
+  vColor = aCol;
+}`;
+
+const FS = `
+precision mediump float;
+varying vec3 vColor;
+uniform float uAlpha;
+void main() {
+  vec2 d = gl_PointCoord - vec2(0.5);
+  float r2 = dot(d, d) * 4.0;
+  if (r2 > 1.0) discard;
+  float a = uAlpha * exp(-r2 * 2.2);
+  gl_FragColor = vec4(vColor, a);
+}`;
+
+let prog, loc = {}, buffer;
+
+if (gl) {
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s), src);
+    return s;
+  };
+  prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  ['uRes', 'uFocal', 'uScale', 'uAngle', 'uAlpha'].forEach(n => loc[n] = gl.getUniformLocation(prog, n));
+
+  buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+
+  const aPos = gl.getAttribLocation(prog, 'aPos');
+  const aCol = gl.getAttribLocation(prog, 'aCol');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(aCol);
+  gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 24, 12);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);      // 加色混合：光点叠加会发亮
+  gl.clearColor(0, 0, 0, 1);
+  gl.disable(gl.DEPTH_TEST);
+}
+
+/* ================== 尺寸 / 自适应 ================== */
+let W = 0, H = 0, dpr = 1, focal = 0, scaleK = 1;
+const stage = document.getElementById('stage');
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = stage.clientWidth;
+  H = stage.clientHeight;
+  const cw = Math.max(1, Math.round(W * dpr));
+  const ch = Math.max(1, Math.round(H * dpr));
+
+  glCanvas.width = cw; glCanvas.height = ch;
+  fxCanvas.width = cw; fxCanvas.height = ch;
+  fx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  scaleK = Math.min(H * 0.72, W * 0.92) / FOCAL_REF;   // 相对原版取景的放大倍数（兼顾竖屏）
+  focal = FOCAL_REF * scaleK * dpr;
+
+  if (gl) {
+    gl.viewport(0, 0, cw, ch);
+    gl.uniform2f(loc.uRes, cw, ch);
+    gl.uniform1f(loc.uFocal, focal);
+    gl.uniform1f(loc.uScale, scaleK * dpr);
+    gl.uniform1f(loc.uAlpha, CONFIG.glow);
+  }
+  initSnow();
+}
+window.addEventListener('resize', resize);
+
+/* ================== 前景 2D 大雪花 ================== */
+let flakes = [];
+function spawn(f) {
+  f.x = rf(0, W);
+  f.y = rf(-80, -10);
+  f.r = rf(10, 16);
+  f.v = rf(30, 45);
+  f.life = (H + 80 - f.y) / f.v;
+  f.max = f.life;
+  return f;
+}
+function initSnow() {
+  flakes = [];
+  for (let i = 0; i < CONFIG.snowFlakes; i++) flakes.push(spawn({}));
+}
+function drawSnow(dt) {
+  for (const f of flakes) {
+    f.y += f.v * dt;
+    f.life -= dt;
+    if (f.life <= 0 || f.y > H + 50) spawn(f);
+  }
+  for (const f of flakes) {
+    if (f.max <= 0) continue;
+    const phase = f.life / f.max;
+    let alpha = phase > 0.3 ? 1 : phase / 0.3;
+    alpha = Math.max(0, Math.min(1, alpha));
+    const r1 = Math.max(1, f.r * 1.3), r2 = Math.max(1, f.r), r3 = Math.max(1, f.r * 0.75),
+          r4 = Math.max(1, f.r * 0.55), r5 = Math.max(1, f.r * 0.45);
+    const a = [alpha / 20, alpha / 12, alpha / 6, alpha / 3, alpha];
+    const radii = [r1, r2, r3, r4, r5];
+    for (let i = 0; i < 5; i++) {
+      if (a[i] <= 0) continue;
+      fx.fillStyle = 'rgba(255,255,255,' + a[i].toFixed(3) + ')';
+      fx.beginPath(); fx.arc(f.x, f.y, radii[i], 0, TAU); fx.fill();
+    }
+  }
+}
+
+/* ================== 交互动画：拖动改变转速 ================== */
+let autoAngle = 0, dragAngle = 0, dragVel = 0;
+let dragging = false, lastX = 0;
+const hint = document.getElementById('hint');
+
+function pointerDown(e) {
+  dragging = true;
+  lastX = e.clientX;
+  dragVel = 0;
+  hint.classList.add('fade');
+}
+function pointerMove(e) {
+  if (!dragging) return;
+  const dx = e.clientX - lastX;
+  lastX = e.clientX;
+  dragAngle += dx * 0.006;
+  dragVel = dx * 0.006;
+}
+function pointerUp() {
+  dragging = false;
+  hint.classList.add('fade');
+}
+stage.addEventListener('pointerdown', pointerDown);
+window.addEventListener('pointermove', pointerMove);
+window.addEventListener('pointerup', pointerUp);
+window.addEventListener('pointercancel', pointerUp);
+setTimeout(() => hint.classList.add('fade'), 6000);
+
+/* ================== 主循环 ================== */
+let last = performance.now();
+function frame(now) {
+  const dtMs = Math.min(now - last, 50);
+  last = now;
+  const dt = dtMs / 1000;
+
+  autoAngle += CONFIG.rotationSpeed * dt * 60;   // 与原版同速（0.0045 / 帧）
+  if (!dragging) {
+    dragVel *= 0.94;
+    dragAngle += dragVel;
+  }
+  const angle = autoAngle + dragAngle;
+
+  if (gl) {
+    gl.uniform1f(loc.uAngle, angle);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.POINTS, 0, COUNT);
+  }
+
+  fx.clearRect(0, 0, W, H);
+  drawSnow(dt);
+
+  requestAnimationFrame(frame);
+}
+
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
